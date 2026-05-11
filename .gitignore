@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.env
+static/
+pgdata/
+*.jpg
+*.png
+!test_face.jpg

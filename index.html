@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html>
+<head><title>Распознавание лиц</title></head>
+<body>
+  <h1>Загрузите фото (одно лицо)</h1>
+  <form id="upload-form" enctype="multipart/form-data">
+    <input type="file" name="photo" accept="image/*" required>
+    <button type="submit">Распознать</button>
+  </form>
+  <div id="result"></div>
+
+  <h2>Загрузить фото (несколько лиц)</h2>
+  <form id="upload-multiple-form" enctype="multipart/form-data">
+    <input type="file" name="photo" accept="image/*" required>
+    <button type="submit">Распознать всех</button>
+  </form>
+  <div id="result-multiple"></div>
+
+  <h2>Зарегистрировать известное лицо</h2>
+  <form id="register-form" enctype="multipart/form-data">
+    <input type="text" name="full_name" placeholder="Имя" required>
+    <input type="file" name="photo" accept="image/*" required>
+    <button type="submit">Зарегистрировать</button>
+  </form>
+
+  <h2>Список людей</h2>
+  <table id="persons-table">
+    <thead><tr><th>Имя</th><th>Профиль</th></tr></thead>
+    <tbody></tbody>
+  </table>
+
+  <script>
+    const uploadForm = document.getElementById('upload-form');
+    const resultDiv = document.getElementById('result');
+    uploadForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const formData = new FormData(uploadForm);
+      try {
+        const resp = await fetch('/upload', { method: 'POST', body: formData });
+        if (!resp.ok) {
+          const err = await resp.json();
+          resultDiv.innerHTML = `<p style="color:red">${err.detail}</p>`;
+          return;
+        }
+        const data = await resp.json();
+        resultDiv.innerHTML = `<p>${data.full_name} ${data.url ? `<a href="${data.url}">профиль</a>` : ''}</p>`;
+      } catch {
+        resultDiv.innerHTML = '<p style="color:red">Ошибка сети</p>';
+      }
+    });
+
+    const uploadMultipleForm = document.getElementById('upload-multiple-form');
+    const resultMultiple = document.getElementById('result-multiple');
+    uploadMultipleForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const formData = new FormData(uploadMultipleForm);
+      try {
+        const resp = await fetch('/upload-multiple', { method: 'POST', body: formData });
+        if (!resp.ok) {
+          const err = await resp.json();
+          resultMultiple.innerHTML = `<p style="color:red">${err.detail}</p>`;
+          return;
+        }
+        const data = await resp.json();
+        resultMultiple.innerHTML = data.results.map(r =>
+          `<p>${r.full_name} ${r.url ? `<a href="${r.url}">профиль</a>` : ''}</p>`
+        ).join('');
+      } catch {
+        resultMultiple.innerHTML = '<p style="color:red">Ошибка сети</p>';
+      }
+    });
+
+    const registerForm = document.getElementById('register-form');
+    registerForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const formData = new FormData(registerForm);
+      try {
+        const resp = await fetch('/register', { method: 'POST', body: formData });
+        if (!resp.ok) { const err = await resp.json(); alert(err.detail); return; }
+        const data = await resp.json();
+        alert(`Зарегистрирован: ${data.full_name} (id=${data.id})`);
+        loadPersonsList();
+      } catch { alert('Ошибка'); }
+    });
+
+    async function loadPersonsList() {
+      const resp = await fetch('/persons');
+      const persons = await resp.json();
+      const tbody = document.querySelector('#persons-table tbody');
+      tbody.innerHTML = persons.map(p =>
+        `<tr><td>${p.full_name}</td><td><a href="/persons/${p.slug}">открыть</a></td></tr>`
+      ).join('');
+    }
+    loadPersonsList();
+  </script>
+</body>
+</html>
