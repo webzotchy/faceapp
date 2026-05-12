@@ -1,4 +1,3 @@
-version: "3.8"
 services:
   db:
     image: ankane/pgvector
@@ -20,10 +19,19 @@ services:
         condition: service_healthy
     environment:
       DB_CONFIG: "dbname=faceapp user=postgres password=pass host=db port=5432"
+      ML_SERVICE_URL: ""   # оставьте пустым для локальной обработки
     volumes:
       - ./static:/app/static
       - ./index.html:/app/index.html
     restart: unless-stopped
+
+  ml:
+    build:
+      context: .
+      dockerfile: Dockerfile.ml
+    restart: unless-stopped
+    expose:
+      - "8001"
 
   nginx:
     image: nginx:1.25.2-alpine

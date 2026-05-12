@@ -4,11 +4,10 @@ import os
 from typing import List, Optional
 
 import numpy as np
-import cv2
-import face_recognition
+import httpx
 import psycopg2
 import psycopg2.extras
-from fastapi import FastAPI, UploadFile, HTTPException, Depends, Form, Path, Query
+from fastapi import FastAPI, UploadFile, HTTPException, Depends, Form
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel
@@ -22,6 +21,7 @@ DB_CONFIG = os.environ.get(
     "DB_CONFIG",
     "dbname=faceapp user=postgres password=pass host=db port=5432"
 )
+ML_SERVICE_URL = os.environ.get("ML_SERVICE_URL", "")  # если пусто – используем локальные функции
 SECRET_KEY = os.environ.get("JWT_SECRET", "сгенерировать_через_openssl_rand_hex_32")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
@@ -63,20 +63,53 @@ class User(BaseModel):
 def get_db():
     return psycopg2.connect(DB_CONFIG)
 
-def detect_faces(image: np.ndarray) -> list[tuple[int,int,int,int]]:
+# Локальные функции (используются, если ML_SERVICE_URL не задан)
+try:
+    import cv2
+    import face_recognition
+except ImportError:
+    cv2 = None
+    face_recognition = None
+
+def detect_faces_local(image: np.ndarray) -> list[tuple[int,int,int,int]]:
     cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
     gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
     faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(30,30))
     return [(x,y,w,h) for (x,y,w,h) in faces]
 
-def detect_faces_all(image: np.ndarray) -> list[tuple[int,int,int,int]]:
-    return detect_faces(image)
+def detect_faces_all_local(image: np.ndarray) -> list[tuple[int,int,int,int]]:
+    return detect_faces_local(image)
 
-def get_embedding(face_img: np.ndarray) -> np.ndarray:
+def get_embedding_local(face_img: np.ndarray) -> np.ndarray:
     encodings = face_recognition.face_encodings(face_img)
     if not encodings:
         raise ValueError("No embedding generated")
     return encodings[0]
+
+# Удалённое получение обработанных лиц
+async def process_faces_remote(image_bytes: bytes) -> list[dict]:
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(
+            f"{ML_SERVICE_URL}/process",
+            files={"photo": ("image.jpg", image_bytes, "image/jpeg")}
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return data["faces"]  # список {"bbox": [x,y,w,h], "embedding": [...]}
+
+# Единая функция, выбирающая локальный или удалённый режим
+async def extract_faces_and_embeddings(img: np.ndarray, image_bytes: bytes) -> list[dict]:
+    if ML_SERVICE_URL:
+        return await process_faces_remote(image_bytes)
+    else:
+        # Локальная обработка: детекция + эмбеддинги
+        faces = detect_faces_all_local(img)
+        results = []
+        for x, y, w, h in faces:
+            face_crop = img[y:y+h, x:x+w]
+            emb = get_embedding_local(face_crop)
+            results.append({"bbox": [x,y,w,h], "embedding": emb.tolist()})
+        return results
 
 def search_database(embedding: np.ndarray, conn) -> tuple | None:
     cur = conn.cursor()
@@ -101,24 +134,6 @@ def add_person(embedding: np.ndarray, full_name: str, slug: str, conn) -> tuple:
     conn.commit()
     cur.close()
     return person_id, full_name, slug, created_at
-
-def process_multiple_faces(img: np.ndarray, conn) -> list[dict]:
-    faces = detect_faces_all(img)
-    if not faces:
-        raise HTTPException(400, "No faces detected")
-    results = []
-    for x, y, w, h in faces:
-        face_crop = img[y:y+h, x:x+w]
-        embedding = get_embedding(face_crop)
-        db_result = search_database(embedding, conn)
-        if db_result:
-            pid, full_name, slug, dist = db_result
-            results.append({"full_name": full_name, "url": f"/persons/{slug}"})
-        else:
-            slug = str(uuid.uuid4())
-            pid, full_name, slug, _ = add_person(embedding, "Неизвестный", slug, conn)
-            results.append({"full_name": "Неизвестный", "url": f"/persons/{slug}"})
-    return results
 
 # -------------------- Безопасность --------------------
 def verify_password(plain_password, hashed_password):
@@ -155,22 +170,27 @@ def get_current_user(token: str = Depends(oauth2_scheme)):
     except JWTError:
         raise HTTPException(401, "Invalid authentication credentials")
 
-# -------------------- Старые эндпоинты (без изменений) --------------------
+# -------------------- Эндпоинты --------------------
 @app.post("/upload", response_model=UploadResponse)
 async def upload_photo(file: UploadFile):
     if not file.content_type.startswith("image/"):
         raise HTTPException(400, "File must be an image")
     contents = await file.read()
     try:
-        img = face_recognition.load_image_file(io.BytesIO(contents))
+        # Для локального режима нужно загрузить изображение
+        if not ML_SERVICE_URL and face_recognition:
+            img = face_recognition.load_image_file(io.BytesIO(contents))
+        else:
+            img = None  # при удалённом режиме изображение загрузит ml-сервис
     except Exception:
         raise HTTPException(400, "Invalid image file")
-    faces = detect_faces(img)
-    if not faces:
+
+    faces_data = await extract_faces_and_embeddings(img, contents)
+    if not faces_data:
         raise HTTPException(400, "No faces detected")
-    x, y, w, h = faces[0]
-    face_crop = img[y:y+h, x:x+w]
-    embedding = get_embedding(face_crop)
+    first = faces_data[0]
+    embedding = np.array(first["embedding"], dtype=np.float64)
+
     conn = get_db()
     try:
         result = search_database(embedding, conn)
@@ -189,13 +209,31 @@ async def upload_multiple_photo(file: UploadFile):
         raise HTTPException(400, "File must be an image")
     contents = await file.read()
     try:
-        img = face_recognition.load_image_file(io.BytesIO(contents))
+        if not ML_SERVICE_URL and face_recognition:
+            img = face_recognition.load_image_file(io.BytesIO(contents))
+        else:
+            img = None
     except Exception:
         raise HTTPException(400, "Invalid image file")
+
+    faces_data = await extract_faces_and_embeddings(img, contents)
+    if not faces_data:
+        raise HTTPException(400, "No faces detected")
+
     conn = get_db()
+    results = []
     try:
-        res = process_multiple_faces(img, conn)
-        return UploadMultipleResponse(results=res)
+        for face in faces_data:
+            embedding = np.array(face["embedding"], dtype=np.float64)
+            db_result = search_database(embedding, conn)
+            if db_result:
+                pid, full_name, slug, dist = db_result
+                results.append({"full_name": full_name, "url": f"/persons/{slug}"})
+            else:
+                slug = str(uuid.uuid4())
+                pid, full_name, slug, _ = add_person(embedding, "Неизвестный", slug, conn)
+                results.append({"full_name": "Неизвестный", "url": f"/persons/{slug}"})
+        return UploadMultipleResponse(results=results)
     finally:
         conn.close()
 
@@ -205,15 +243,19 @@ async def register_face(photo: UploadFile, full_name: str = Form(...)):
         raise HTTPException(400, "File must be an image")
     contents = await photo.read()
     try:
-        img = face_recognition.load_image_file(io.BytesIO(contents))
+        if not ML_SERVICE_URL and face_recognition:
+            img = face_recognition.load_image_file(io.BytesIO(contents))
+        else:
+            img = None
     except Exception:
         raise HTTPException(400, "Invalid image file")
-    faces = detect_faces(img)
-    if not faces:
+
+    faces_data = await extract_faces_and_embeddings(img, contents)
+    if not faces_data:
         raise HTTPException(400, "No faces detected")
-    x, y, w, h = faces[0]
-    face_crop = img[y:y+h, x:x+w]
-    embedding = get_embedding(face_crop)
+    first = faces_data[0]
+    embedding = np.array(first["embedding"], dtype=np.float64)
+
     conn = get_db()
     try:
         slug = str(uuid.uuid4())
@@ -247,13 +289,11 @@ def get_person(slug: str):
         raise HTTPException(404, "Person not found")
     return PersonResponse(**row)
 
-# -------------------- Фронтенд (расширенный) --------------------
 @app.get("/", response_class=HTMLResponse)
 def index():
     with open("index.html", "r", encoding="utf-8") as f:
         return f.read()
 
-# -------------------- Аутентификация --------------------
 @app.post("/token", response_model=Token)
 def login(form_data: OAuth2PasswordRequestForm = Depends()):
     user = get_user_from_db(form_data.username)
@@ -262,7 +302,6 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()):
     access_token = create_access_token(data={"sub": user["username"]})
     return {"access_token": access_token, "token_type": "bearer"}
 
-# -------------------- Админ-панель --------------------
 @app.get("/admin", response_class=HTMLResponse)
 def admin_panel(current_user: User = Depends(get_current_user)):
     conn = get_db()
@@ -271,31 +310,29 @@ def admin_panel(current_user: User = Depends(get_current_user)):
     persons = cur.fetchall()
     cur.close()
     conn.close()
-    
-    html = """
+
+    html = f"""
     <html>
     <head><title>Админ-панель</title></head>
     <body>
     <h1>Управление лицами</h1>
-    <p>Пользователь: {username}</p>
+    <p>Пользователь: {current_user.username}</p>
     <table border="1">
     <tr><th>Имя</th><th>Slug</th><th>Создан</th><th>Действие</th></tr>
-    """.format(username=current_user.username)
+    """
     for p in persons:
         html += f"""
         <tr>
             <td>{p['full_name']}</td>
             <td>{p['slug']}</td>
             <td>{p['created_at']}</td>
-            <td>
-                <button onclick="deletePerson('{p['slug']}')">Удалить</button>
-            </td>
+            <td><button onclick="deletePerson('{p['slug']}')">Удалить</button></td>
         </tr>"""
     html += """
     </table>
     <script>
     async function deletePerson(slug) {
-        if (!confirm('Удалить запись ' + slug + '?')) return;
+        if (!confirm('Удалить ' + slug + '?')) return;
         const token = prompt('Введите токен доступа:');
         const resp = await fetch('/persons/' + slug, {
             method: 'DELETE',
@@ -327,7 +364,7 @@ def delete_person(slug: str, current_user: User = Depends(get_current_user)):
     conn.close()
     return {"deleted": slug}
 
-# -------------------- Health Check и метрики --------------------
+# Health Check и метрики
 Instrumentator().instrument(app).expose(app)
 
 @app.get("/health")

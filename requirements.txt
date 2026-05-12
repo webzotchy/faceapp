@@ -9,3 +9,4 @@ passlib==1.7.4
 bcrypt==4.0.1
 python-multipart
 prometheus-fastapi-instrumentator==5.9.1
+httpx==0.24.0
